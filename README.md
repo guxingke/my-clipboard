@@ -53,6 +53,8 @@ cp -R build/MyClipboard.app /Applications/
 
 脚本执行 release 构建、组装 app bundle 并做 ad-hoc 签名（`codesign -s -`）。未做公证，首次打开需在「系统设置 > 隐私与安全性」放行。
 
+图标源为 `scripts/AppIcon.svg`，`scripts/make-icon.sh` 将其渲染为 `scripts/AppIcon.icns`（经 NSImage 光栅化，不依赖 rsvg/ImageMagick）。icns 随仓库提交，改图标后手动执行一次即可。
+
 macOS 15.4+ 对程序化读取剪贴板会反复弹确认，需在「系统设置 > 隐私与安全性 > 粘贴板」将 MyClipboard 设为「始终允许」。首次启动会检测并提示。
 
 ## 快捷键
