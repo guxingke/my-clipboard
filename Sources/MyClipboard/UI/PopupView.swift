@@ -1,0 +1,416 @@
+import SwiftUI
+
+// 弹出面板与看板历史页共用的预览数据；load 在后台线程调用
+struct ItemPreview {
+    var item: ClipItem
+    var text: String?
+    var image: NSImage?
+    var truncated = false
+
+    static func load(item: ClipItem, db: ClipDatabase) -> ItemPreview {
+        var text: String?
+        var image: NSImage?
+        var truncated = false
+        if let id = item.id, let contents = try? db.contents(forItem: id) {
+            if item.kind == .image {
+                if let c = contents.first(where: { $0.type == PBType.heic }),
+                   let d = db.loadData(c) {
+                    image = NSImage(data: d)
+                }
+            }
+            if image == nil {
+                if let c = contents.first(where: { $0.type == PBType.plainText }),
+                   let d = db.loadData(c) {
+                    text = String(data: d, encoding: .utf8)
+                } else if let c = contents.first(where: { $0.type == PBType.fileURL }),
+                          let d = db.loadData(c) {
+                    text = String(data: d, encoding: .utf8)
+                }
+                if let t = text, t.count > PopupModel.previewCharLimit {
+                    text = String(t.prefix(PopupModel.previewCharLimit))
+                    truncated = true
+                }
+            }
+        }
+        return ItemPreview(item: item, text: text, image: image, truncated: truncated)
+    }
+}
+
+final class PopupModel: ObservableObject {
+    private let db: ClipDatabase
+    var onClose: () -> Void = {}
+    var onOpenManager: () -> Void = {}
+
+    @Published var query = ""
+    @Published var items: [ClipItem] = []
+    @Published var selectedIndex = 0 {
+        didSet { schedulePreview() }
+    }
+    @Published var preview: ItemPreview?
+    // 搜索时每条候选的命中片段与当前关键词（用于行内展示与高亮）
+    @Published var snippets: [Int64: String] = [:]
+    @Published var currentTerm = ""
+
+    // 大文本只预览开头：SwiftUI Text 排版超长字符串会卡主线程
+    static let previewCharLimit = 20_000
+
+    private var searchTask: Task<Void, Never>?
+    private var previewTask: Task<Void, Never>?
+    // 代际守卫：detached 查询完成顺序不保证与发起顺序一致，
+    // 只允许最后一次发起的查询更新 UI，否则慢的旧结果会覆盖新结果
+    private var generation = 0
+
+    init(db: ClipDatabase) {
+        self.db = db
+    }
+
+    // 仅主线程调用
+    func reload() {
+        query = ""
+        fetch("")
+    }
+
+    func queryChanged() {
+        searchTask?.cancel()
+        let q = query
+        searchTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(80))
+            guard !Task.isCancelled else { return }
+            await MainActor.run { [weak self] in self?.fetch(q) }
+        }
+    }
+
+    private func fetch(_ q: String) {
+        generation += 1
+        let gen = generation
+        Task.detached { [db] in
+            let result = (try? db.items(matching: q, limit: 300)) ?? []
+            let term = q.split(whereSeparator: \.isWhitespace).first.map(String.init) ?? ""
+            let snips = term.isEmpty ? [:]
+                : ((try? db.snippets(ids: result.compactMap(\.id), term: term)) ?? [:])
+            await MainActor.run { [weak self] in
+                guard let self, gen == self.generation else { return }
+                self.items = result
+                self.snippets = snips
+                self.currentTerm = term
+                self.selectedIndex = 0
+                self.schedulePreview()
+            }
+        }
+    }
+
+    // 预览懒加载：选中后小延迟再读 blob，方向键快速滚动时不产生 IO
+    private func schedulePreview() {
+        previewTask?.cancel()
+        guard items.indices.contains(selectedIndex) else {
+            preview = nil
+            return
+        }
+        let item = items[selectedIndex]
+        previewTask = Task.detached { [db] in
+            try? await Task.sleep(for: .milliseconds(60))
+            guard !Task.isCancelled else { return }
+            let p = ItemPreview.load(item: item, db: db)
+            await MainActor.run { [weak self] in
+                guard let self, !Task.isCancelled else { return }
+                self.preview = p
+            }
+        }
+    }
+
+    func moveSelection(_ delta: Int) {
+        guard !items.isEmpty else { return }
+        selectedIndex = max(0, min(items.count - 1, selectedIndex + delta))
+    }
+
+    func copySelected(plainTextOnly: Bool = false) {
+        guard items.indices.contains(selectedIndex) else { return }
+        let item = items[selectedIndex]
+        let dbRef = db
+        Task.detached {
+            PasteboardWriter.write(item: item, db: dbRef, plainTextOnly: plainTextOnly)
+        }
+        onClose()
+    }
+
+    func copy(at index: Int) {
+        selectedIndex = index
+        copySelected()
+    }
+
+    // 就地更新 pin 状态，不重查（保持列表位置；下次打开面板按新排序）
+    func togglePin(at index: Int) {
+        guard items.indices.contains(index), let id = items[index].id else { return }
+        let newValue = !items[index].pinned
+        items[index].pinned = newValue
+        let dbRef = db
+        Task.detached { try? dbRef.setPinned(id, newValue) }
+    }
+
+    func togglePinSelected() {
+        togglePin(at: selectedIndex)
+    }
+
+    func deleteSelected() {
+        guard items.indices.contains(selectedIndex), let id = items[selectedIndex].id else { return }
+        items.remove(at: selectedIndex)
+        if selectedIndex >= items.count {
+            selectedIndex = max(0, items.count - 1)
+        }
+        schedulePreview()
+        let dbRef = db
+        Task.detached { try? dbRef.delete(ids: [id]) }
+    }
+}
+
+struct PopupView: View {
+    @ObservedObject var model: PopupModel
+    @FocusState private var searchFocused: Bool
+
+    var body: some View {
+        VStack(spacing: 0) {
+            TextField("搜索历史…", text: $model.query)
+                .textFieldStyle(.plain)
+                .font(.title3)
+                .padding(12)
+                .focused($searchFocused)
+                .onChange(of: model.query) { model.queryChanged() }
+                .onSubmit { model.copySelected() }
+                .onKeyPress(.upArrow) { model.moveSelection(-1); return .handled }
+                .onKeyPress(.downArrow) { model.moveSelection(1); return .handled }
+                .onKeyPress(phases: .down) { press in
+                    if press.key == .return, press.modifiers.contains(.shift) {
+                        model.copySelected(plainTextOnly: true)
+                        return .handled
+                    }
+                    guard press.modifiers.contains(.command) else { return .ignored }
+                    // backspace 依输入路径不同可能表示为 KeyEquivalent.delete、DEL(0x7F) 或 BS(0x08)
+                    if press.key == .delete
+                        || press.characters == "\u{7F}"
+                        || press.characters == "\u{08}" {
+                        model.deleteSelected()
+                        return .handled
+                    }
+                    switch press.characters {
+                    case "p":
+                        model.togglePinSelected()
+                        return .handled
+                    case ",":
+                        model.onOpenManager()
+                        return .handled
+                    case "1"..."9":
+                        let idx = Int(press.characters)! - 1
+                        if model.items.indices.contains(idx) { model.copy(at: idx) }
+                        return .handled
+                    default:
+                        return .ignored
+                    }
+                }
+
+            Divider()
+
+            if model.items.isEmpty {
+                Spacer()
+                Text(model.query.isEmpty ? "暂无历史" : "无匹配结果")
+                    .foregroundStyle(.secondary)
+                Spacer()
+            } else {
+                HStack(spacing: 0) {
+                    ScrollViewReader { proxy in
+                        ScrollView {
+                            LazyVStack(spacing: 0) {
+                                // 行身份必须唯一且用 item.id：此前叠加 .id(idx) 序号身份，
+                                // 数组替换后序号不变，LazyVStack 缓存不失效，列表冻结在旧内容
+                                ForEach(Array(model.items.enumerated()), id: \.element.id) { idx, item in
+                                    PopupRow(item: item, selected: idx == model.selectedIndex,
+                                             index: idx,
+                                             snippet: item.id.flatMap { model.snippets[$0] },
+                                             term: model.currentTerm)
+                                        .gesture(TapGesture(count: 2).onEnded {
+                                            model.copy(at: idx)
+                                        })
+                                        .simultaneousGesture(TapGesture().onEnded {
+                                            model.selectedIndex = idx
+                                        })
+                                        .contextMenu {
+                                            Button(item.pinned ? "取消固定" : "固定 (⌘P)") {
+                                                model.togglePin(at: idx)
+                                            }
+                                            Button("删除 (⌘⌫)", role: .destructive) {
+                                                model.selectedIndex = idx
+                                                model.deleteSelected()
+                                            }
+                                        }
+                                }
+                            }
+                        }
+                        .onChange(of: model.selectedIndex) {
+                            if model.items.indices.contains(model.selectedIndex) {
+                                proxy.scrollTo(model.items[model.selectedIndex].id)
+                            }
+                        }
+                        .onChange(of: model.items.first?.id) {
+                            if let first = model.items.first?.id {
+                                proxy.scrollTo(first, anchor: .top)
+                            }
+                        }
+                    }
+                    .frame(width: 300)
+
+                    Divider()
+
+                    PreviewPane(preview: model.preview)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+
+                Divider()
+
+                HStack(spacing: 12) {
+                    keyHint("↩", "复制")
+                    keyHint("⇧↩", "纯文本")
+                    keyHint("⌘1-9", "直选")
+                    keyHint("⌘P", "固定")
+                    keyHint("⌘⌫", "删除")
+                    keyHint("⌘,", "管理")
+                    keyHint("esc", "关闭")
+                    Spacer()
+                    Text("\(model.items.count) 条")
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 5)
+            }
+        }
+        .frame(width: 760, height: 480)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+        .onAppear { searchFocused = true }
+    }
+
+    private func keyHint(_ key: String, _ label: String) -> some View {
+        HStack(spacing: 4) {
+            Text(key)
+                .font(.caption2.monospaced())
+                .padding(.horizontal, 4)
+                .padding(.vertical, 1)
+                .background(.quaternary, in: RoundedRectangle(cornerRadius: 3))
+            Text(label)
+        }
+    }
+}
+
+struct PopupRow: View {
+    let item: ClipItem
+    let selected: Bool
+    var index: Int = 99
+    var snippet: String?
+    var term: String = ""
+
+    var body: some View {
+        HStack(spacing: 8) {
+            if let thumb = item.thumbnail, let img = NSImage(data: thumb) {
+                Image(nsImage: img)
+                    .resizable().aspectRatio(contentMode: .fit)
+                    .frame(maxWidth: 44, maxHeight: 28)
+                    .clipShape(RoundedRectangle(cornerRadius: 3))
+            } else {
+                Image(systemName: iconName)
+                    .foregroundStyle(.secondary)
+                    .frame(width: 16)
+            }
+            Text(displayText)
+                .lineLimit(1)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            if item.pinned {
+                Image(systemName: "pin.fill")
+                    .font(.caption2).foregroundStyle(.orange)
+            }
+            if index < 9 {
+                Text("⌘\(index + 1)")
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(.tertiary)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+        .background(selected ? Color.accentColor.opacity(0.25) : .clear)
+        .contentShape(Rectangle())
+    }
+
+    // 搜索时展示命中片段并高亮关键词；否则展示文本开头
+    private var displayText: AttributedString {
+        let raw = (snippet ?? item.previewText).replacingOccurrences(of: "\n", with: " ")
+        var a = AttributedString(raw)
+        if !term.isEmpty,
+           let r = a.range(of: term, options: [.caseInsensitive]) {
+            a[r].inlinePresentationIntent = .stronglyEmphasized
+            a[r].foregroundColor = .orange
+        }
+        return a
+    }
+
+    private var iconName: String {
+        switch item.kind {
+        case .text: return "doc.plaintext"
+        case .image: return "photo"
+        case .file: return "folder"
+        }
+    }
+}
+
+struct PreviewPane: View {
+    let preview: ItemPreview?
+
+    var body: some View {
+        if let p = preview {
+            VStack(spacing: 0) {
+                Group {
+                    if let image = p.image {
+                        Image(nsImage: image)
+                            .resizable().aspectRatio(contentMode: .fit)
+                            .padding(12)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else {
+                        ScrollView {
+                            Text(p.text ?? p.item.previewText)
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(12)
+                        }
+                    }
+                }
+                .frame(maxHeight: .infinity)
+
+                Divider()
+
+                VStack(alignment: .leading, spacing: 3) {
+                    if p.truncated {
+                        Label("大文本仅预览开头，复制不受影响", systemImage: "info.circle")
+                            .foregroundStyle(.orange)
+                    }
+                    metaRow("类型", p.item.kind.label)
+                    if let app = p.item.appBundleID {
+                        metaRow("来源", app)
+                    }
+                    metaRow("复制于", p.item.createdAt.formatted(date: .abbreviated, time: .shortened))
+                    metaRow("最近使用", p.item.lastUsedAt.formatted(.relative(presentation: .named)))
+                    metaRow("大小", formatBytes(p.item.totalBytes))
+                }
+                .font(.caption)
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        } else {
+            Text("无预览")
+                .foregroundStyle(.tertiary)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    private func metaRow(_ label: String, _ value: String) -> some View {
+        HStack(spacing: 8) {
+            Text(label).foregroundStyle(.secondary).frame(width: 56, alignment: .leading)
+            Text(value).lineLimit(1)
+        }
+    }
+}
