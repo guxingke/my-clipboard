@@ -25,6 +25,8 @@ struct ClipItem: Codable, FetchableRecord, MutablePersistableRecord, Identifiabl
     var contentHash: String
     var totalBytes: Int64
     var pinned: Bool
+    // 收藏：免于清理与自动淘汰，不参与排序置顶
+    var favorite: Bool = false
     var thumbnail: Data?
 
     mutating func didInsert(_ inserted: InsertionSuccess) { id = inserted.rowID }
@@ -55,6 +57,7 @@ struct StorageUsage {
     var blobBytes: Int64 = 0
     var itemCount: Int = 0
     var pinnedCount: Int = 0
+    var favoriteCount: Int = 0
     var bytesByKind: [ItemKind: Int64] = [:]
 
     var totalBytes: Int64 { dbBytes + blobBytes }

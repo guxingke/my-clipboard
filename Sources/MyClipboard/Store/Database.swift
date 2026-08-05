@@ -77,6 +77,11 @@ final class ClipDatabase {
                 CREATE VIRTUAL TABLE item_fts USING fts5(text, tokenize='trigram')
                 """)
         }
+        m.registerMigration("v2_favorite") { db in
+            try db.alter(table: "item") { t in
+                t.add(column: "favorite", .boolean).notNull().defaults(to: false)
+            }
+        }
         return m
     }
 
@@ -167,7 +172,7 @@ final class ClipDatabase {
             createdAt: capture.date, lastUsedAt: capture.date,
             appBundleID: capture.appBundleID, kind: kind,
             previewText: preview, contentHash: hash,
-            totalBytes: totalBytes, pinned: false, thumbnail: thumbnail)
+            totalBytes: totalBytes, pinned: false, favorite: false, thumbnail: thumbnail)
 
         try pool.write { db in
             try item.insert(db)
@@ -212,6 +217,14 @@ final class ClipDatabase {
         }
     }
 
+    func setFavorite(_ id: Int64, _ favorite: Bool) throws {
+        try pool.write { db in
+            try db.execute(
+                sql: "UPDATE item SET favorite = ? WHERE id = ?",
+                arguments: [favorite, id])
+        }
+    }
+
     // MARK: - 查询
 
     // 返回 nil 表示无过滤（查询为空）
@@ -245,7 +258,8 @@ final class ClipDatabase {
     }
 
     private func filteredRequest(_ db: GRDB.Database, terms: [String],
-                                 kind: ItemKind?) throws -> QueryInterfaceRequest<ClipItem> {
+                                 kind: ItemKind?,
+                                 favoritesOnly: Bool) throws -> QueryInterfaceRequest<ClipItem> {
         var request: QueryInterfaceRequest<ClipItem>
         if let ids = try matchedIDs(db, terms: terms) {
             request = ClipItem.filter(Array(ids).contains(Column("id")))
@@ -253,15 +267,17 @@ final class ClipDatabase {
             request = ClipItem.all()
         }
         if let kind { request = request.filter(Column("kind") == kind.rawValue) }
+        if favoritesOnly { request = request.filter(Column("favorite") == true) }
         return request
     }
 
     // 空格分词，词间 AND；每词命中 = FTS(≥3字符 trigram / 短词 LIKE) ∪ previewText LIKE（图片/文件兜底）
-    func items(matching query: String, kind: ItemKind? = nil,
+    func items(matching query: String, kind: ItemKind? = nil, favoritesOnly: Bool = false,
                limit: Int, offset: Int = 0) throws -> [ClipItem] {
         try pool.read { db in
             let terms = query.split(whereSeparator: \.isWhitespace).map(String.init)
-            var request = try filteredRequest(db, terms: terms, kind: kind)
+            var request = try filteredRequest(db, terms: terms, kind: kind,
+                                              favoritesOnly: favoritesOnly)
             // 搜索时按时间排，pinned 不置顶（置顶会让高频匹配的 pinned 项看起来"结果没变"）
             if terms.isEmpty {
                 request = request.order(Column("pinned").desc, Column("lastUsedAt").desc)
@@ -274,10 +290,12 @@ final class ClipDatabase {
         }
     }
 
-    func count(matching query: String, kind: ItemKind? = nil) throws -> Int {
+    func count(matching query: String, kind: ItemKind? = nil,
+               favoritesOnly: Bool = false) throws -> Int {
         try pool.read { db in
             let terms = query.split(whereSeparator: \.isWhitespace).map(String.init)
-            return try filteredRequest(db, terms: terms, kind: kind).fetchCount(db)
+            return try filteredRequest(db, terms: terms, kind: kind,
+                                       favoritesOnly: favoritesOnly).fetchCount(db)
         }
     }
 
@@ -346,7 +364,7 @@ final class ClipDatabase {
         try pool.read { db in
             var request = ClipItem
                 .filter(Column("lastUsedAt") < olderThan)
-                .filter(Column("pinned") == false)
+                .filter(Column("pinned") == false && Column("favorite") == false)
             if let kind { request = request.filter(Column("kind") == kind.rawValue) }
             let count = try request.fetchCount(db)
             let bytes = try Int64.fetchOne(
@@ -360,18 +378,18 @@ final class ClipDatabase {
         let ids = try pool.read { db -> [Int64] in
             var request = ClipItem
                 .filter(Column("lastUsedAt") < olderThan)
-                .filter(Column("pinned") == false)
+                .filter(Column("pinned") == false && Column("favorite") == false)
             if let kind { request = request.filter(Column("kind") == kind.rawValue) }
             return try request.selectPrimaryKey(as: Int64.self).fetchAll(db)
         }
         return try delete(ids: ids)
     }
 
-    // 找出最旧的未固定条目（自动淘汰用）
-    func oldestUnpinnedIDs(limit: Int) throws -> [Int64] {
+    // 找出最旧的可淘汰条目（自动淘汰用）：固定与收藏都不参与
+    func oldestEvictableIDs(limit: Int) throws -> [Int64] {
         try pool.read { db in
             try ClipItem
-                .filter(Column("pinned") == false)
+                .filter(Column("pinned") == false && Column("favorite") == false)
                 .order(Column("lastUsedAt").asc)
                 .limit(limit)
                 .selectPrimaryKey(as: Int64.self)
@@ -399,6 +417,7 @@ final class ClipDatabase {
         try pool.read { db in
             u.itemCount = try ClipItem.fetchCount(db)
             u.pinnedCount = try ClipItem.filter(Column("pinned") == true).fetchCount(db)
+            u.favoriteCount = try ClipItem.filter(Column("favorite") == true).fetchCount(db)
             let rows = try Row.fetchAll(
                 db, sql: "SELECT kind, SUM(totalBytes) AS b FROM item GROUP BY kind")
             for row in rows {

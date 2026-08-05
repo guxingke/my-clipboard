@@ -1,6 +1,6 @@
 import Foundation
 
-// 软配额：超限默认只报告，不删任何数据；autoEvict 开启后才淘汰最旧未固定条目
+// 软配额：超限默认只报告，不删任何数据；autoEvict 开启后才淘汰最旧的未固定且未收藏条目
 final class QuotaManager {
     private let db: ClipDatabase
     private let settings: SettingsStore
@@ -30,7 +30,7 @@ final class QuotaManager {
         var freed: Int64 = 0
         var rounds = 0
         while try status().isOver, rounds < 20 {
-            let ids = try db.oldestUnpinnedIDs(limit: 50)
+            let ids = try db.oldestEvictableIDs(limit: 50)
             if ids.isEmpty { break }
             freed += try db.delete(ids: ids)
             rounds += 1

@@ -42,6 +42,7 @@ final class PopupModel: ObservableObject {
     var onOpenManager: () -> Void = {}
 
     @Published var query = ""
+    @Published var favoritesOnly = false
     @Published var items: [ClipItem] = []
     @Published var selectedIndex = 0 {
         didSet { schedulePreview() }
@@ -67,7 +68,13 @@ final class PopupModel: ObservableObject {
     // 仅主线程调用
     func reload() {
         query = ""
+        favoritesOnly = false
         fetch("")
+    }
+
+    func toggleFavoritesFilter() {
+        favoritesOnly.toggle()
+        fetch(query)
     }
 
     func queryChanged() {
@@ -83,8 +90,9 @@ final class PopupModel: ObservableObject {
     private func fetch(_ q: String) {
         generation += 1
         let gen = generation
+        let favOnly = favoritesOnly
         Task.detached { [db] in
-            let result = (try? db.items(matching: q, limit: 300)) ?? []
+            let result = (try? db.items(matching: q, favoritesOnly: favOnly, limit: 300)) ?? []
             let term = q.split(whereSeparator: \.isWhitespace).first.map(String.init) ?? ""
             let snips = term.isEmpty ? [:]
                 : ((try? db.snippets(ids: result.compactMap(\.id), term: term)) ?? [:])
@@ -151,6 +159,19 @@ final class PopupModel: ObservableObject {
         togglePin(at: selectedIndex)
     }
 
+    // 同 togglePin：就地更新，筛选中取消收藏的条目留到下次取数才消失
+    func toggleFavorite(at index: Int) {
+        guard items.indices.contains(index), let id = items[index].id else { return }
+        let newValue = !items[index].favorite
+        items[index].favorite = newValue
+        let dbRef = db
+        Task.detached { try? dbRef.setFavorite(id, newValue) }
+    }
+
+    func toggleFavoriteSelected() {
+        toggleFavorite(at: selectedIndex)
+    }
+
     func deleteSelected() {
         guard items.indices.contains(selectedIndex), let id = items[selectedIndex].id else { return }
         items.remove(at: selectedIndex)
@@ -195,6 +216,12 @@ struct PopupView: View {
                     case "p":
                         model.togglePinSelected()
                         return .handled
+                    case "l":
+                        model.toggleFavoriteSelected()
+                        return .handled
+                    case "f":
+                        model.toggleFavoritesFilter()
+                        return .handled
                     case ",":
                         model.onOpenManager()
                         return .handled
@@ -211,7 +238,7 @@ struct PopupView: View {
 
             if model.items.isEmpty {
                 Spacer()
-                Text(model.query.isEmpty ? "暂无历史" : "无匹配结果")
+                Text(emptyMessage)
                     .foregroundStyle(.secondary)
                 Spacer()
             } else {
@@ -235,6 +262,9 @@ struct PopupView: View {
                                         .contextMenu {
                                             Button(item.pinned ? "取消固定" : "固定 (⌘P)") {
                                                 model.togglePin(at: idx)
+                                            }
+                                            Button(item.favorite ? "取消收藏" : "收藏 (⌘L)") {
+                                                model.toggleFavorite(at: idx)
                                             }
                                             Button("删除 (⌘⌫)", role: .destructive) {
                                                 model.selectedIndex = idx
@@ -268,8 +298,9 @@ struct PopupView: View {
                 HStack(spacing: 12) {
                     keyHint("↩", "复制")
                     keyHint("⇧↩", "纯文本")
-                    keyHint("⌘1-9", "直选")
                     keyHint("⌘P", "固定")
+                    keyHint("⌘L", "收藏")
+                    keyHint("⌘F", "只看收藏", active: model.favoritesOnly)
                     keyHint("⌘⌫", "删除")
                     keyHint("⌘,", "管理")
                     keyHint("esc", "关闭")
@@ -287,7 +318,17 @@ struct PopupView: View {
         .onAppear { searchFocused = true }
     }
 
-    private func keyHint(_ key: String, _ label: String) -> some View {
+    // 空列表时底栏不显示，退出收藏筛选的提示只能放这里
+    private var emptyMessage: String {
+        switch (model.favoritesOnly, model.query.isEmpty) {
+        case (true, true): return "暂无收藏（⌘F 返回全部）"
+        case (true, false): return "收藏中无匹配结果（⌘F 返回全部）"
+        case (false, true): return "暂无历史"
+        case (false, false): return "无匹配结果"
+        }
+    }
+
+    private func keyHint(_ key: String, _ label: String, active: Bool = false) -> some View {
         HStack(spacing: 4) {
             Text(key)
                 .font(.caption2.monospaced())
@@ -296,6 +337,7 @@ struct PopupView: View {
                 .background(.quaternary, in: RoundedRectangle(cornerRadius: 3))
             Text(label)
         }
+        .foregroundStyle(active ? AnyShapeStyle(Color.pink) : AnyShapeStyle(.secondary))
     }
 }
 
@@ -321,6 +363,10 @@ struct PopupRow: View {
             Text(displayText)
                 .lineLimit(1)
                 .frame(maxWidth: .infinity, alignment: .leading)
+            if item.favorite {
+                Image(systemName: "heart.fill")
+                    .font(.caption2).foregroundStyle(.pink)
+            }
             if item.pinned {
                 Image(systemName: "pin.fill")
                     .font(.caption2).foregroundStyle(.orange)

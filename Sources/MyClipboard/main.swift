@@ -45,7 +45,7 @@ if let i = CommandLine.arguments.firstIndex(of: "--query"),
         for it in items.prefix(15) {
             let p = it.previewText.replacingOccurrences(of: "\n", with: " ").prefix(40)
             let s = it.id.flatMap { snips[$0] }.map { " | snip: \($0.prefix(40))" } ?? ""
-            print("  [\(it.id ?? -1)] pin=\(it.pinned ? 1 : 0) \(p)\(s)")
+            print("  [\(it.id ?? -1)] pin=\(it.pinned ? 1 : 0) fav=\(it.favorite ? 1 : 0) \(p)\(s)")
         }
         exit(0)
     } catch {
@@ -90,7 +90,20 @@ func runSelfTest() throws {
     // 统计与删除回收
     var usage = try db.usage()
     assert(usage.itemCount == 2)
-    let freed = try db.delete(ids: [id, bigItem.id!])
+
+    // 收藏：可筛选，且免于时间清理（显式删除仍然生效）
+    let favCap = Capture(
+        contents: [(PBType.plainText, Data("收藏保护测试".utf8))],
+        appBundleID: nil, date: Date(timeIntervalSinceNow: -365 * 86400))
+    let favItem = try db.insert(favCap)!
+    try db.setFavorite(favItem.id!, true)
+    assert(try! db.items(matching: "", favoritesOnly: true, limit: 10).count == 1, "收藏筛选失败")
+    assert(try! db.usage().favoriteCount == 1, "收藏计数失败")
+    let cleaned = try db.cleanup(olderThan: Date(timeIntervalSinceNow: -86400), kind: nil)
+    assert(cleaned == 0, "收藏条目被时间清理删除")
+    assert(try! db.usage().itemCount == 3, "清理误删")
+
+    let freed = try db.delete(ids: [id, bigItem.id!, favItem.id!])
     assert(freed > 0, "删除未计量")
     usage = try db.usage()
     assert(usage.itemCount == 0, "删除不彻底")

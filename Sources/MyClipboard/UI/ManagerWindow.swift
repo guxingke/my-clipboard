@@ -35,6 +35,7 @@ final class ManagerModel: ObservableObject {
     @Published var totalCount = 0
     @Published var query = ""
     @Published var kindFilter: ItemKind?
+    @Published var favoritesOnly = false
     @Published var selection = Set<Int64?>()
     @Published var status: QuotaManager.Status?
     @Published var message = ""
@@ -67,11 +68,13 @@ final class ManagerModel: ObservableObject {
     func reload() {
         let q = query
         let kind = kindFilter
+        let favOnly = favoritesOnly
         let limit = loadedLimit
         loading = true
         Task.detached { [db, quota] in
-            let items = (try? db.items(matching: q, kind: kind, limit: limit)) ?? []
-            let total = (try? db.count(matching: q, kind: kind)) ?? 0
+            let items = (try? db.items(matching: q, kind: kind, favoritesOnly: favOnly,
+                                       limit: limit)) ?? []
+            let total = (try? db.count(matching: q, kind: kind, favoritesOnly: favOnly)) ?? 0
             let status = try? quota.status()
             await MainActor.run { [weak self] in
                 self?.items = items
@@ -105,6 +108,12 @@ final class ManagerModel: ObservableObject {
     func togglePin(_ item: ClipItem) {
         guard let id = item.id else { return }
         try? db.setPinned(id, !item.pinned)
+        reload()
+    }
+
+    func toggleFavorite(_ item: ClipItem) {
+        guard let id = item.id else { return }
+        try? db.setFavorite(id, !item.favorite)
         reload()
     }
 
@@ -179,6 +188,8 @@ struct HistoryTab: View {
                 }
                 .frame(maxWidth: 160)
                 .onChange(of: model.kindFilter) { model.filterChanged() }
+                Toggle("只看收藏", isOn: $model.favoritesOnly)
+                    .onChange(of: model.favoritesOnly) { model.filterChanged() }
                 Spacer()
                 if !model.selection.isEmpty {
                     Button(role: .destructive) {
@@ -192,6 +203,10 @@ struct HistoryTab: View {
             Table(model.items, selection: $model.selection) {
                 TableColumn("预览") { item in
                     HStack(spacing: 6) {
+                        if item.favorite {
+                            Image(systemName: "heart.fill")
+                                .font(.caption2).foregroundStyle(.pink)
+                        }
                         if item.pinned {
                             Image(systemName: "pin.fill")
                                 .font(.caption2).foregroundStyle(.orange)
@@ -218,6 +233,7 @@ struct HistoryTab: View {
                 if ids.count == 1, let id = ids.first ?? nil,
                    let item = model.items.first(where: { $0.id == id }) {
                     Button(item.pinned ? "取消固定" : "固定") { model.togglePin(item) }
+                    Button(item.favorite ? "取消收藏" : "收藏") { model.toggleFavorite(item) }
                 }
                 Button("删除", role: .destructive) {
                     model.selection = ids
@@ -270,7 +286,9 @@ struct StorageTab: View {
                             }
                         }
                     }
-                    LabeledContent("条目", value: "\(s.usage.itemCount)（固定 \(s.usage.pinnedCount)）")
+                    LabeledContent(
+                        "条目",
+                        value: "\(s.usage.itemCount)（固定 \(s.usage.pinnedCount)，收藏 \(s.usage.favoriteCount)）")
                     LabeledContent("数据库", value: formatBytes(s.usage.dbBytes))
                     LabeledContent("外置文件", value: formatBytes(s.usage.blobBytes))
                     ForEach(ItemKind.allCases, id: \.self) { k in
@@ -280,7 +298,7 @@ struct StorageTab: View {
                     }
                 }
             }
-            Section("按条件清理（固定条目不受影响）") {
+            Section("按条件清理（固定与收藏条目不受影响）") {
                 Stepper("清理 \(cleanupDays) 天前未使用的条目", value: $cleanupDays, in: 1...3650)
                 Picker("类型", selection: $cleanupKind) {
                     Text("全部").tag(ItemKind?.none)
@@ -461,7 +479,7 @@ struct SettingsTab: View {
                     .frame(maxWidth: 220)
                     Text("GB")
                 }
-                Toggle("超配额时自动淘汰最旧未固定条目", isOn: $settings.autoEvict)
+                Toggle("超配额时自动淘汰最旧条目（固定与收藏除外）", isOn: $settings.autoEvict)
                 Text("关闭时（默认）超配额只提示，需在「存储」页手动清理。")
                     .font(.caption).foregroundStyle(.secondary)
             }
