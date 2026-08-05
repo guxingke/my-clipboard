@@ -111,7 +111,60 @@ func runSelfTest() throws {
     assert(usage.blobBytes == 0, "blob 文件未清理")
     assert(try! db.items(matching: "历史工具", limit: 10).isEmpty, "FTS 未同步删除")
 
+    try checkTags(db)
     try checkHotkeyMigration()
+}
+
+// 标签：自动推理、手动增删、否决记录、筛选 AND 语义、级联删除
+private func checkTags(_ db: ClipDatabase) throws {
+    // JWT 捕获后自动贴 JWT 标签
+    let jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9" +
+        ".eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIn0" +
+        ".SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJVadQssw5c"
+    let jwtItem = try db.insert(Capture(
+        contents: [(PBType.plainText, Data(jwt.utf8))], appBundleID: nil, date: Date()))!
+    let jwtTags = try db.tags(forItem: jwtItem.id!)
+    assert(jwtTags.map(\.name).contains("JWT"), "JWT 标签推理失败: \(jwtTags.map(\.name))")
+    assert(jwtTags.first { $0.name == "JWT" }?.source == "auto", "自动标签来源应为 auto")
+
+    // ssh 命令贴 SSH + IP；user@host 形式不应误判为邮箱
+    let sshItem = try db.insert(Capture(
+        contents: [(PBType.plainText, Data("ssh deploy@192.168.1.10 -p 2222".utf8))],
+        appBundleID: nil, date: Date()))!
+    let sshTagNames = try db.tags(forItem: sshItem.id!).map(\.name)
+    assert(sshTagNames.contains("SSH"), "SSH 标签推理失败: \(sshTagNames)")
+    assert(sshTagNames.contains("IP"), "IP 标签推理失败: \(sshTagNames)")
+    assert(!sshTagNames.contains("邮箱"), "ssh user@host 误判为邮箱")
+
+    // 手动加标签
+    try db.addTag(itemId: jwtItem.id!, name: "工作")
+    assert(try! db.tags(forItem: jwtItem.id!).first { $0.name == "工作" }?.source == "manual",
+           "手动标签失败")
+
+    // 移除 auto 标签 → 记录否决
+    let jwtTag = try db.tags(forItem: jwtItem.id!).first { $0.name == "JWT" }!
+    try db.removeTag(itemId: jwtItem.id!, tagId: jwtTag.id)
+    assert(try! !db.tags(forItem: jwtItem.id!).contains { $0.name == "JWT" }, "标签移除失败")
+    let rejected = try db.pool.read {
+        try Int.fetchOne($0, sql: "SELECT COUNT(*) FROM item_tag_rejected WHERE itemId = ?",
+                         arguments: [jwtItem.id!])!
+    }
+    assert(rejected == 1, "auto 标签否决未记录")
+
+    // 筛选：单标签命中，多标签 AND
+    let byTag = try db.items(matching: "", tags: ["工作"], limit: 10)
+    assert(byTag.count == 1 && byTag[0].id == jwtItem.id!, "标签筛选失败")
+    assert(try! db.items(matching: "", tags: ["工作", "SSH"], limit: 10).isEmpty,
+           "多标签 AND 语义失败")
+    assert(try! db.count(matching: "", tags: ["SSH"]) == 1, "count 标签筛选失败")
+    assert(try! db.allTagsInUse().count >= 3, "allTagsInUse 失败")
+
+    // 删除条目后关联级联清理
+    try db.delete(ids: [jwtItem.id!, sshItem.id!])
+    let left = try db.pool.read {
+        try Int.fetchOne($0, sql: "SELECT COUNT(*) FROM item_tag")!
+    }
+    assert(left == 0, "item_tag 未级联删除")
 }
 
 // 热键设置：两级迁移 + 多组增删去重，用独立 UserDefaults suite，不碰真实设置

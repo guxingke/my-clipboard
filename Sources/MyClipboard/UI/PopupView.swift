@@ -51,6 +51,13 @@ final class PopupModel: ObservableObject {
     // 搜索时每条候选的命中片段与当前关键词（用于行内展示与高亮）
     @Published var snippets: [Int64: String] = [:]
     @Published var currentTerm = ""
+    // 标签：筛选条候选、chips 选中集合（多选 AND）、当前列表各条目的标签
+    @Published var allTags: [Tag] = []
+    @Published var selectedTags: Set<String> = []
+    @Published var itemTags: [Int64: [ClipDatabase.TagInfo]] = [:]
+    // 标签编辑：非 nil 表示正在为该条目编辑，顶部出现编辑条
+    @Published var editingTagsFor: Int64?
+    @Published var tagDraft = ""
 
     // 大文本只预览开头：SwiftUI Text 排版超长字符串会卡主线程
     static let previewCharLimit = 20_000
@@ -69,12 +76,32 @@ final class PopupModel: ObservableObject {
     func reload() {
         query = ""
         favoritesOnly = false
+        selectedTags = []
+        editingTagsFor = nil
+        reloadTags()
         fetch("")
     }
 
     func toggleFavoritesFilter() {
         favoritesOnly.toggle()
         fetch(query)
+    }
+
+    // 筛选条 chips 开关
+    func toggleTagFilter(_ name: String) {
+        if selectedTags.contains(name) {
+            selectedTags.remove(name)
+        } else {
+            selectedTags.insert(name)
+        }
+        fetch(query)
+    }
+
+    private func reloadTags() {
+        Task.detached { [db] in
+            let tags = (try? db.allTagsInUse()) ?? []
+            await MainActor.run { [weak self] in self?.allTags = tags }
+        }
     }
 
     func queryChanged() {
@@ -91,14 +118,30 @@ final class PopupModel: ObservableObject {
         generation += 1
         let gen = generation
         let favOnly = favoritesOnly
+        // `#标签` 语法：从查询剥离，与 chips 选中集合并集；其余词走文本检索
+        var tags = selectedTags
+        var textTerms: [String] = []
+        for w in q.split(whereSeparator: \.isWhitespace) {
+            if w.hasPrefix("#"), w.count > 1 {
+                tags.insert(String(w.dropFirst()))
+            } else {
+                textTerms.append(String(w))
+            }
+        }
+        let textQuery = textTerms.joined(separator: " ")
+        let tagList = tags.sorted()
         Task.detached { [db] in
-            let result = (try? db.items(matching: q, favoritesOnly: favOnly, limit: 300)) ?? []
-            let term = q.split(whereSeparator: \.isWhitespace).first.map(String.init) ?? ""
+            let result = (try? db.items(matching: textQuery, favoritesOnly: favOnly,
+                                        tags: tagList, limit: 300)) ?? []
+            let ids = result.compactMap(\.id)
+            let tagMap = (try? db.tags(forItems: ids)) ?? [:]
+            let term = textTerms.first ?? ""
             let snips = term.isEmpty ? [:]
-                : ((try? db.snippets(ids: result.compactMap(\.id), term: term)) ?? [:])
+                : ((try? db.snippets(ids: ids, term: term)) ?? [:])
             await MainActor.run { [weak self] in
                 guard let self, gen == self.generation else { return }
                 self.items = result
+                self.itemTags = tagMap
                 self.snippets = snips
                 self.currentTerm = term
                 self.selectedIndex = 0
@@ -182,11 +225,59 @@ final class PopupModel: ObservableObject {
         let dbRef = db
         Task.detached { try? dbRef.delete(ids: [id]) }
     }
+
+    // MARK: - 标签编辑
+
+    func beginEditTags(at index: Int) {
+        guard items.indices.contains(index), let id = items[index].id else { return }
+        editingTagsFor = id
+        tagDraft = (itemTags[id] ?? []).map(\.name).joined(separator: ", ")
+    }
+
+    func beginEditTagsSelected() {
+        beginEditTags(at: selectedIndex)
+    }
+
+    // 保存时 diff：新增写 manual，被删的走 removeTag（auto 会记录否决）
+    func commitEditTags() {
+        guard let id = editingTagsFor else { return }
+        editingTagsFor = nil
+        let newNames = Set(tagDraft.split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty })
+        let old = itemTags[id] ?? []
+        let toAdd = newNames.subtracting(old.map(\.name))
+        let toRemove = old.filter { !newNames.contains($0.name) }
+        guard !toAdd.isEmpty || !toRemove.isEmpty else { return }
+        let dbRef = db
+        Task.detached {
+            for n in toAdd { try? dbRef.addTag(itemId: id, name: n) }
+            for t in toRemove { try? dbRef.removeTag(itemId: id, tagId: t.id) }
+            let map = (try? dbRef.tags(forItems: [id])) ?? [:]
+            let all = (try? dbRef.allTagsInUse()) ?? []
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.itemTags[id] = map[id] ?? []
+                self.allTags = all
+            }
+        }
+    }
+
+    func cancelEditTags() {
+        editingTagsFor = nil
+    }
+
+    // 预览面板 meta 用
+    func tagNames(forItem id: Int64?) -> [String] {
+        guard let id else { return [] }
+        return (itemTags[id] ?? []).map(\.name)
+    }
 }
 
 struct PopupView: View {
     @ObservedObject var model: PopupModel
     @FocusState private var searchFocused: Bool
+    @FocusState private var tagEditFocused: Bool
 
     var body: some View {
         VStack(spacing: 0) {
@@ -219,6 +310,9 @@ struct PopupView: View {
                     case "l":
                         model.toggleFavoriteSelected()
                         return .handled
+                    case "t":
+                        model.beginEditTagsSelected()
+                        return .handled
                     case "f":
                         model.toggleFavoritesFilter()
                         return .handled
@@ -236,6 +330,16 @@ struct PopupView: View {
 
             Divider()
 
+            if model.editingTagsFor != nil {
+                tagEditBar
+                Divider()
+            }
+
+            if !model.allTags.isEmpty {
+                tagFilterBar
+                Divider()
+            }
+
             if model.items.isEmpty {
                 Spacer()
                 Text(emptyMessage)
@@ -252,7 +356,8 @@ struct PopupView: View {
                                     PopupRow(item: item, selected: idx == model.selectedIndex,
                                              index: idx,
                                              snippet: item.id.flatMap { model.snippets[$0] },
-                                             term: model.currentTerm)
+                                             term: model.currentTerm,
+                                             tags: model.tagNames(forItem: item.id))
                                         .gesture(TapGesture(count: 2).onEnded {
                                             model.copy(at: idx)
                                         })
@@ -265,6 +370,9 @@ struct PopupView: View {
                                             }
                                             Button(item.favorite ? "取消收藏" : "收藏 (⌘L)") {
                                                 model.toggleFavorite(at: idx)
+                                            }
+                                            Button("编辑标签 (⌘T)") {
+                                                model.beginEditTags(at: idx)
                                             }
                                             Button("删除 (⌘⌫)", role: .destructive) {
                                                 model.selectedIndex = idx
@@ -289,7 +397,8 @@ struct PopupView: View {
 
                     Divider()
 
-                    PreviewPane(preview: model.preview)
+                    PreviewPane(preview: model.preview,
+                                tags: model.tagNames(forItem: model.preview?.item.id))
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
 
@@ -300,6 +409,7 @@ struct PopupView: View {
                     keyHint("⇧↩", "纯文本")
                     keyHint("⌘P", "固定")
                     keyHint("⌘L", "收藏")
+                    keyHint("⌘T", "标签")
                     keyHint("⌘F", "只看收藏", active: model.favoritesOnly)
                     keyHint("⌘⌫", "删除")
                     keyHint("⌘,", "管理")
@@ -316,6 +426,52 @@ struct PopupView: View {
         .frame(width: 760, height: 480)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
         .onAppear { searchFocused = true }
+    }
+
+    // 标签编辑条：⌘T / 右键菜单唤出，Enter 保存、Esc 取消
+    private var tagEditBar: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "tag")
+                .foregroundStyle(.secondary)
+            TextField("标签（逗号分隔，Enter 保存 / Esc 取消）", text: $model.tagDraft)
+                .textFieldStyle(.plain)
+                .focused($tagEditFocused)
+                .onSubmit {
+                    model.commitEditTags()
+                    searchFocused = true
+                }
+                .onExitCommand {
+                    model.cancelEditTags()
+                    searchFocused = true
+                }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .onAppear { tagEditFocused = true }
+    }
+
+    // 标签筛选条：点击切换，多选 AND；与搜索框的 `#标签` 语法并集生效
+    private var tagFilterBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                Image(systemName: "line.3.horizontal.decrease.circle")
+                    .foregroundStyle(.tertiary)
+                ForEach(model.allTags) { tag in
+                    let active = model.selectedTags.contains(tag.name)
+                    Text(tag.name)
+                        .font(.caption)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(
+                            active ? Color.accentColor.opacity(0.35)
+                                   : Color.secondary.opacity(0.12),
+                            in: Capsule())
+                        .onTapGesture { model.toggleTagFilter(tag.name) }
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+        }
     }
 
     // 空列表时底栏不显示，退出收藏筛选的提示只能放这里
@@ -347,6 +503,7 @@ struct PopupRow: View {
     var index: Int = 99
     var snippet: String?
     var term: String = ""
+    var tags: [String] = []
 
     var body: some View {
         HStack(spacing: 8) {
@@ -363,6 +520,18 @@ struct PopupRow: View {
             Text(displayText)
                 .lineLimit(1)
                 .frame(maxWidth: .infinity, alignment: .leading)
+            ForEach(tags.prefix(2), id: \.self) { t in
+                Text(t)
+                    .font(.caption2)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(Color.accentColor.opacity(0.18), in: Capsule())
+            }
+            if tags.count > 2 {
+                Text("+\(tags.count - 2)")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+            }
             if item.favorite {
                 Image(systemName: "heart.fill")
                     .font(.caption2).foregroundStyle(.pink)
@@ -406,6 +575,7 @@ struct PopupRow: View {
 
 struct PreviewPane: View {
     let preview: ItemPreview?
+    var tags: [String] = []
 
     var body: some View {
         if let p = preview {
@@ -435,6 +605,9 @@ struct PreviewPane: View {
                             .foregroundStyle(.orange)
                     }
                     metaRow("类型", p.item.kind.label)
+                    if !tags.isEmpty {
+                        metaRow("标签", tags.joined(separator: ", "))
+                    }
                     if let app = p.item.appBundleID {
                         metaRow("来源", app)
                     }

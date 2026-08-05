@@ -45,6 +45,24 @@ struct ClipContent: Codable, FetchableRecord, MutablePersistableRecord {
     mutating func didInsert(_ inserted: InsertionSuccess) { id = inserted.rowID }
 }
 
+struct Tag: Codable, FetchableRecord, MutablePersistableRecord, Identifiable, Hashable {
+    static let databaseTableName = "tag"
+
+    var id: Int64?
+    var name: String
+
+    mutating func didInsert(_ inserted: InsertionSuccess) { id = inserted.rowID }
+}
+
+struct ItemTag: Codable, FetchableRecord, MutablePersistableRecord {
+    static let databaseTableName = "item_tag"
+
+    var itemId: Int64
+    var tagId: Int64
+    // 'auto'（推理器贴的）| 'manual'（用户加的）
+    var source: String
+}
+
 // 一次剪贴板捕获（原始类型 + 数据），存储前经过转码/落盘
 struct Capture {
     var contents: [(type: String, data: Data)]

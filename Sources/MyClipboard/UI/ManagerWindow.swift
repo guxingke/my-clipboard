@@ -35,11 +35,14 @@ final class ManagerModel: ObservableObject {
     @Published var totalCount = 0
     @Published var query = ""
     @Published var kindFilter: ItemKind?
+    @Published var tagFilter: String?
+    @Published var allTags: [Tag] = []
     @Published var favoritesOnly = false
     @Published var selection = Set<Int64?>()
     @Published var status: QuotaManager.Status?
     @Published var message = ""
     @Published var preview: ItemPreview?
+    @Published var itemTags: [Int64: [ClipDatabase.TagInfo]] = [:]
     private var previewTask: Task<Void, Never>?
 
     static let pageSize = 2000
@@ -69,16 +72,22 @@ final class ManagerModel: ObservableObject {
         let q = query
         let kind = kindFilter
         let favOnly = favoritesOnly
+        let tags = tagFilter.map { [$0] } ?? []
         let limit = loadedLimit
         loading = true
         Task.detached { [db, quota] in
             let items = (try? db.items(matching: q, kind: kind, favoritesOnly: favOnly,
-                                       limit: limit)) ?? []
-            let total = (try? db.count(matching: q, kind: kind, favoritesOnly: favOnly)) ?? 0
+                                       tags: tags, limit: limit)) ?? []
+            let total = (try? db.count(matching: q, kind: kind,
+                                       favoritesOnly: favOnly, tags: tags)) ?? 0
+            let tagMap = (try? db.tags(forItems: items.compactMap(\.id))) ?? [:]
+            let allTags = (try? db.allTagsInUse()) ?? []
             let status = try? quota.status()
             await MainActor.run { [weak self] in
                 self?.items = items
                 self?.totalCount = total
+                self?.itemTags = tagMap
+                self?.allTags = allTags
                 self?.status = status
                 self?.loading = false
             }
@@ -167,7 +176,9 @@ struct HistoryTab: View {
         HStack(spacing: 0) {
             historyList
             Divider()
-            PreviewPane(preview: model.preview)
+            PreviewPane(preview: model.preview,
+                        tags: model.preview?.item.id
+                            .flatMap { model.itemTags[$0] }?.map(\.name) ?? [])
                 .frame(width: 300)
         }
         .onChange(of: model.selection) { model.selectionChanged() }
@@ -188,6 +199,14 @@ struct HistoryTab: View {
                 }
                 .frame(maxWidth: 160)
                 .onChange(of: model.kindFilter) { model.filterChanged() }
+                Picker("标签", selection: $model.tagFilter) {
+                    Text("全部").tag(String?.none)
+                    ForEach(model.allTags) { t in
+                        Text(t.name).tag(String?.some(t.name))
+                    }
+                }
+                .frame(maxWidth: 160)
+                .onChange(of: model.tagFilter) { model.filterChanged() }
                 Toggle("只看收藏", isOn: $model.favoritesOnly)
                     .onChange(of: model.favoritesOnly) { model.filterChanged() }
                 Spacer()
@@ -221,6 +240,12 @@ struct HistoryTab: View {
                 }
                 .width(min: 200, ideal: 320)
                 TableColumn("类型") { Text($0.kind.label) }.width(50)
+                TableColumn("标签") { item in
+                    Text((item.id.flatMap { model.itemTags[$0] } ?? [])
+                        .map(\.name).joined(separator: ", "))
+                        .lineLimit(1)
+                }
+                .width(min: 60, ideal: 110)
                 TableColumn("来源") { Text($0.appBundleID ?? "-").lineLimit(1) }
                     .width(min: 80, ideal: 140)
                 TableColumn("最近使用") {

@@ -82,6 +82,28 @@ final class ClipDatabase {
                 t.add(column: "favorite", .boolean).notNull().defaults(to: false)
             }
         }
+        m.registerMigration("v3_tags") { db in
+            try db.create(table: "tag") { t in
+                t.autoIncrementedPrimaryKey("id")
+                t.column("name", .text).notNull().collate(.nocase).unique()
+            }
+            try db.create(table: "item_tag") { t in
+                t.column("itemId", .integer).notNull()
+                    .references("item", onDelete: .cascade)
+                t.column("tagId", .integer).notNull()
+                    .references("tag", onDelete: .cascade)
+                t.column("source", .text).notNull() // 'auto' | 'manual'
+                t.primaryKey(["itemId", "tagId"])
+            }
+            // 用户移除过的 auto 标签：重新推理时不再贴回
+            try db.create(table: "item_tag_rejected") { t in
+                t.column("itemId", .integer).notNull()
+                    .references("item", onDelete: .cascade)
+                t.column("tagId", .integer).notNull()
+                    .references("tag", onDelete: .cascade)
+                t.primaryKey(["itemId", "tagId"])
+            }
+        }
         return m
     }
 
@@ -154,6 +176,8 @@ final class ClipDatabase {
         } else if kind == .text {
             preview = String((plainText ?? "").prefix(300))
         }
+        // 自动标签：只对文本内容推理，随条目在下方同一事务落库
+        let inferredTags = plainText.map { Tagger.infer($0) } ?? []
         let totalBytes = stored.reduce(Int64(0)) { $0 + Int64($1.data.count) }
 
         // 大内容先落盘（事务外 IO）
@@ -187,6 +211,18 @@ final class ClipDatabase {
                 try db.execute(
                     sql: "INSERT INTO item_fts(rowid, text) VALUES (?, ?)",
                     arguments: [item.id!, ftsText])
+            }
+            for name in inferredTags {
+                let tid = try tagID(db, name: name)
+                // 用户否决过的 auto 标签不再贴回（新条目不会有，为存量回填预留）
+                let rejected = try Int.fetchOne(
+                    db, sql: "SELECT 1 FROM item_tag_rejected WHERE itemId = ? AND tagId = ?",
+                    arguments: [item.id!, tid]) != nil
+                if !rejected {
+                    try db.execute(
+                        sql: "INSERT OR IGNORE INTO item_tag(itemId, tagId, source) VALUES (?, ?, 'auto')",
+                        arguments: [item.id!, tid])
+                }
             }
         }
         return item
@@ -259,7 +295,8 @@ final class ClipDatabase {
 
     private func filteredRequest(_ db: GRDB.Database, terms: [String],
                                  kind: ItemKind?,
-                                 favoritesOnly: Bool) throws -> QueryInterfaceRequest<ClipItem> {
+                                 favoritesOnly: Bool,
+                                 tags: [String]) throws -> QueryInterfaceRequest<ClipItem> {
         var request: QueryInterfaceRequest<ClipItem>
         if let ids = try matchedIDs(db, terms: terms) {
             request = ClipItem.filter(Array(ids).contains(Column("id")))
@@ -268,16 +305,25 @@ final class ClipDatabase {
         }
         if let kind { request = request.filter(Column("kind") == kind.rawValue) }
         if favoritesOnly { request = request.filter(Column("favorite") == true) }
+        if !tags.isEmpty {
+            // 多标签 AND：条目须同时关联全部标签
+            request = request.filter(sql: """
+                item.id IN (
+                    SELECT itemId FROM item_tag JOIN tag ON tag.id = item_tag.tagId
+                    WHERE tag.name IN (\(sqlPlaceholders(tags.count)))
+                    GROUP BY itemId HAVING COUNT(DISTINCT tag.name) = \(tags.count))
+                """, arguments: StatementArguments(tags))
+        }
         return request
     }
 
     // 空格分词，词间 AND；每词命中 = FTS(≥3字符 trigram / 短词 LIKE) ∪ previewText LIKE（图片/文件兜底）
     func items(matching query: String, kind: ItemKind? = nil, favoritesOnly: Bool = false,
-               limit: Int, offset: Int = 0) throws -> [ClipItem] {
+               tags: [String] = [], limit: Int, offset: Int = 0) throws -> [ClipItem] {
         try pool.read { db in
             let terms = query.split(whereSeparator: \.isWhitespace).map(String.init)
             var request = try filteredRequest(db, terms: terms, kind: kind,
-                                              favoritesOnly: favoritesOnly)
+                                              favoritesOnly: favoritesOnly, tags: tags)
             // 搜索时按时间排，pinned 不置顶（置顶会让高频匹配的 pinned 项看起来"结果没变"）
             if terms.isEmpty {
                 request = request.order(Column("pinned").desc, Column("lastUsedAt").desc)
@@ -291,11 +337,11 @@ final class ClipDatabase {
     }
 
     func count(matching query: String, kind: ItemKind? = nil,
-               favoritesOnly: Bool = false) throws -> Int {
+               favoritesOnly: Bool = false, tags: [String] = []) throws -> Int {
         try pool.read { db in
             let terms = query.split(whereSeparator: \.isWhitespace).map(String.init)
             return try filteredRequest(db, terms: terms, kind: kind,
-                                       favoritesOnly: favoritesOnly).fetchCount(db)
+                                       favoritesOnly: favoritesOnly, tags: tags).fetchCount(db)
         }
     }
 
@@ -332,6 +378,98 @@ final class ClipDatabase {
         if let d = content.inlineData { return d }
         if let p = content.blobPath { return blobStore.read(p) }
         return nil
+    }
+
+    // MARK: - 标签
+
+    struct TagInfo: Hashable {
+        var id: Int64
+        var name: String
+        var source: String // 'auto' | 'manual'
+    }
+
+    private func tagID(_ db: GRDB.Database, name: String) throws -> Int64 {
+        if let id = try Int64.fetchOne(
+            db, sql: "SELECT id FROM tag WHERE name = ?", arguments: [name]) {
+            return id
+        }
+        var t = Tag(name: name)
+        try t.insert(db)
+        return t.id!
+    }
+
+    func tags(forItem id: Int64) throws -> [TagInfo] {
+        try pool.read { db in
+            try Row.fetchAll(db, sql: """
+                SELECT tag.id, tag.name, item_tag.source FROM item_tag
+                JOIN tag ON tag.id = item_tag.tagId
+                WHERE item_tag.itemId = ? ORDER BY tag.name
+                """, arguments: [id]).map {
+                TagInfo(id: $0["id"], name: $0["name"], source: $0["source"])
+            }
+        }
+    }
+
+    // 列表行展示用：一次 IN 查询取回全部行的标签
+    func tags(forItems ids: [Int64]) throws -> [Int64: [TagInfo]] {
+        guard !ids.isEmpty else { return [:] }
+        return try pool.read { db in
+            let rows = try Row.fetchAll(db, sql: """
+                SELECT item_tag.itemId, tag.id, tag.name, item_tag.source FROM item_tag
+                JOIN tag ON tag.id = item_tag.tagId
+                WHERE item_tag.itemId IN (\(sqlPlaceholders(ids.count)))
+                ORDER BY tag.name
+                """, arguments: StatementArguments(ids))
+            var out: [Int64: [TagInfo]] = [:]
+            for r in rows {
+                out[r["itemId"], default: []].append(
+                    TagInfo(id: r["id"], name: r["name"], source: r["source"]))
+            }
+            return out
+        }
+    }
+
+    // 筛选条用：至少被一个条目使用的标签
+    func allTagsInUse() throws -> [Tag] {
+        try pool.read { db in
+            try Tag.fetchAll(db, sql: """
+                SELECT DISTINCT tag.* FROM tag
+                JOIN item_tag ON item_tag.tagId = tag.id
+                ORDER BY tag.name
+                """)
+        }
+    }
+
+    // 手动加标签；重复加同名标签是 no-op，曾否决的同名 auto 标签被重新接受
+    func addTag(itemId: Int64, name: String) throws {
+        let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return }
+        try pool.write { db in
+            let tid = try tagID(db, name: name)
+            try db.execute(
+                sql: "INSERT OR IGNORE INTO item_tag(itemId, tagId, source) VALUES (?, ?, 'manual')",
+                arguments: [itemId, tid])
+            try db.execute(
+                sql: "DELETE FROM item_tag_rejected WHERE itemId = ? AND tagId = ?",
+                arguments: [itemId, tid])
+        }
+    }
+
+    // 移除标签；auto 来源的记录否决，重新推理时不再贴回
+    func removeTag(itemId: Int64, tagId: Int64) throws {
+        try pool.write { db in
+            let source = try String.fetchOne(
+                db, sql: "SELECT source FROM item_tag WHERE itemId = ? AND tagId = ?",
+                arguments: [itemId, tagId])
+            try db.execute(
+                sql: "DELETE FROM item_tag WHERE itemId = ? AND tagId = ?",
+                arguments: [itemId, tagId])
+            if source == "auto" {
+                try db.execute(
+                    sql: "INSERT OR IGNORE INTO item_tag_rejected(itemId, tagId) VALUES (?, ?)",
+                    arguments: [itemId, tagId])
+            }
+        }
     }
 
     // MARK: - 删除与空间回收
