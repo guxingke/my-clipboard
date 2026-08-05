@@ -27,9 +27,10 @@ final class AppCore: NSObject, NSMenuDelegate {
     let manager: ManagerWindowController
 
     private var monitor: ClipboardMonitor?
-    private var hotKey: HotKey?
+    private var hotKeys: [HotKey] = []
     private var statusItem: NSStatusItem?
     private var usageMenuItem: NSMenuItem?
+    private var openPanelMenuItem: NSMenuItem?
     private var cancellables = Set<AnyCancellable>()
     // 捕获处理（哈希/转码/写库）串行后台执行，不占主线程
     private let captureQueue = DispatchQueue(label: "com.gxk.myclipboard.capture", qos: .utility)
@@ -55,15 +56,15 @@ final class AppCore: NSObject, NSMenuDelegate {
         }
         setupMainMenu()
         setupStatusItem()
-        registerHotKey()
+        registerHotKeys()
         startMonitor()
 
         // @Published 在 willSet 阶段发布，sink 里回读属性拿到的是旧值；
         // receive(on:) 把投递推迟到下一个 runloop，届时属性已赋值完成
-        settings.$hotkeyKeyCode.combineLatest(settings.$hotkeyModifiers)
-            .dropFirst().removeDuplicates(by: ==)
+        settings.$hotkeys
+            .dropFirst().removeDuplicates()
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in self?.registerHotKey() }
+            .sink { [weak self] _ in self?.registerHotKeys() }
             .store(in: &cancellables)
         settings.$pollInterval
             .dropFirst().removeDuplicates()
@@ -96,12 +97,13 @@ final class AppCore: NSObject, NSMenuDelegate {
         monitor = m
     }
 
-    private func registerHotKey() {
-        hotKey?.unregister()
-        hotKey = HotKey(
-            keyCode: UInt32(settings.hotkeyKeyCode),
-            modifiers: UInt32(settings.hotkeyModifiers)) { [weak self] in
-            self?.panel.toggle()
+    // 多组热键行为相同；被占用的组合注册失败，静默跳过
+    private func registerHotKeys() {
+        hotKeys.forEach { $0.unregister() }
+        hotKeys = settings.hotkeys.compactMap { b in
+            HotKey(keyCode: UInt32(b.keyCode), modifiers: UInt32(b.carbonModifiers)) { [weak self] in
+                self?.panel.toggle()
+            }
         }
     }
 
@@ -139,8 +141,8 @@ final class AppCore: NSObject, NSMenuDelegate {
         menu.delegate = self
         let open = NSMenuItem(title: "打开剪贴板面板", action: #selector(openPanel), keyEquivalent: "")
         open.target = self
-        open.toolTip = settings.hotkeyDisplay
         menu.addItem(open)
+        openPanelMenuItem = open
         let board = NSMenuItem(title: "管理看板…", action: #selector(openManager), keyEquivalent: "")
         board.target = self
         menu.addItem(board)
@@ -156,8 +158,9 @@ final class AppCore: NSObject, NSMenuDelegate {
         statusItem = item
     }
 
-    // 打开菜单时才计算占用，平时零开销
+    // 打开菜单时才计算占用，平时零开销；热键提示同时刷新（设置页改动后不会过时）
     func menuNeedsUpdate(_ menu: NSMenu) {
+        openPanelMenuItem?.toolTip = settings.hotkeys.map(\.display).joined(separator: " / ")
         guard let s = try? quota.status() else { return }
         let over = s.isOver ? "（已超配额）" : ""
         usageMenuItem?.title =

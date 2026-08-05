@@ -444,8 +444,13 @@ struct SettingsTab: View {
     @State private var launchAtLogin = LaunchAtLogin.isEnabled
     @State private var launchError = ""
     @State private var newIgnoredApp = ""
-    @State private var recordingHotkey = false
+    @State private var recording: RecordTarget?
     @State private var keyMonitor: Any?
+
+    private enum RecordTarget: Equatable {
+        case new
+        case replace(String)
+    }
 
     var body: some View {
         Form {
@@ -516,23 +521,37 @@ struct SettingsTab: View {
                         .disabled(newIgnoredApp.trimmingCharacters(in: .whitespaces).isEmpty)
                 }
             }
-            Section("热键") {
-                HStack {
-                    Text("唤出面板")
-                    Spacer()
-                    Button(recordingHotkey ? "按下新组合键…（⎋ 取消）" : settings.hotkeyDisplay) {
-                        recordingHotkey ? stopRecording() : startRecording()
+            Section("热键（唤出面板，最多 \(HotKeyBinding.maxCount) 组）") {
+                ForEach(settings.hotkeys) { hk in
+                    HStack {
+                        Button(recording == .replace(hk.id) ? "按下新组合键…（⎋ 取消）" : hk.display) {
+                            recording == .replace(hk.id) ? stopRecording() : startRecording(.replace(hk.id))
+                        }
+                        Spacer()
+                        Button {
+                            settings.removeHotkey(hk.id)
+                        } label: {
+                            Image(systemName: "minus.circle").foregroundStyle(.red)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(settings.hotkeys.count <= 1)
                     }
                 }
-                Text("需包含 ⌘/⌃/⌥ 至少一个修饰键。被系统占用的组合（如「表情与符号」的 ⌃⌘Space）注册后也不会触发。")
+                if settings.hotkeys.count < HotKeyBinding.maxCount {
+                    Button(recording == .new ? "按下新组合键…（⎋ 取消）" : "添加热键") {
+                        recording == .new ? stopRecording() : startRecording(.new)
+                    }
+                }
+                Text("多组热键行为相同。需包含 ⌘/⌃/⌥ 至少一个修饰键。被系统占用的组合（如「表情与符号」的 ⌃⌘Space）注册后也不会触发。")
                     .font(.caption).foregroundStyle(.secondary)
             }
         }
         .formStyle(.grouped)
     }
 
-    private func startRecording() {
-        recordingHotkey = true
+    private func startRecording(_ target: RecordTarget) {
+        stopRecording()
+        recording = target
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
             if event.keyCode == UInt16(kVK_Escape) {
                 stopRecording()
@@ -547,17 +566,23 @@ struct SettingsTab: View {
             let display = HotKeyFormat.display(
                 keyCode: event.keyCode, flags: flags,
                 characters: event.charactersIgnoringModifiers)
-            settings.setHotkey(
+            let binding = HotKeyBinding(
                 keyCode: Int(event.keyCode),
                 carbonModifiers: Int(flags.carbonFlags),
                 display: display)
+            switch target {
+            case .new:
+                settings.setHotkey(binding, replacing: nil)
+            case .replace(let id):
+                settings.setHotkey(binding, replacing: id)
+            }
             stopRecording()
             return nil
         }
     }
 
     private func stopRecording() {
-        recordingHotkey = false
+        recording = nil
         if let m = keyMonitor {
             NSEvent.removeMonitor(m)
             keyMonitor = nil

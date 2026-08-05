@@ -30,15 +30,11 @@ final class SettingsStore: ObservableObject {
     @Published var pollInterval: Double {
         didSet { defaults.set(pollInterval, forKey: "pollInterval") }
     }
-    // 自定义热键：Carbon keyCode + Carbon 修饰键 + 展示串
-    @Published var hotkeyKeyCode: Int {
-        didSet { defaults.set(hotkeyKeyCode, forKey: "hotkeyKeyCode") }
-    }
-    @Published var hotkeyModifiers: Int {
-        didSet { defaults.set(hotkeyModifiers, forKey: "hotkeyModifiers") }
-    }
-    @Published var hotkeyDisplay: String {
-        didSet { defaults.set(hotkeyDisplay, forKey: "hotkeyDisplay") }
+    // 自定义唤出热键，可配多组（上限 HotKeyBinding.maxCount），行为相同
+    @Published var hotkeys: [HotKeyBinding] {
+        didSet {
+            defaults.set(try? JSONEncoder().encode(hotkeys), forKey: "hotkeys")
+        }
     }
     // "center" | "mouse"
     @Published var popupPosition: String {
@@ -56,25 +52,44 @@ final class SettingsStore: ObservableObject {
         autoEvict = defaults.bool(forKey: "autoEvict")
         let interval = defaults.object(forKey: "pollInterval") as? Double
         pollInterval = interval ?? 0.2
-        if let kc = defaults.object(forKey: "hotkeyKeyCode") as? Int {
-            hotkeyKeyCode = kc
-            hotkeyModifiers = defaults.object(forKey: "hotkeyModifiers") as? Int ?? 0
-            hotkeyDisplay = defaults.string(forKey: "hotkeyDisplay") ?? "?"
+        // 迁移两级：多组 → 旧单组三字段 → 更旧的预设。旧 key 保留不删，便于回退旧版本
+        if let data = defaults.data(forKey: "hotkeys"),
+           let list = try? JSONDecoder().decode([HotKeyBinding].self, from: data),
+           !list.isEmpty {
+            hotkeys = list
+        } else if let kc = defaults.object(forKey: "hotkeyKeyCode") as? Int {
+            hotkeys = [HotKeyBinding(
+                keyCode: kc,
+                carbonModifiers: defaults.object(forKey: "hotkeyModifiers") as? Int ?? 0,
+                display: defaults.string(forKey: "hotkeyDisplay") ?? "?")]
         } else {
-            // 旧版预设迁移
             let preset = HotKeyPreset(rawValue:
                 defaults.string(forKey: "hotkeyPreset") ?? "") ?? .ctrlCmdSpace
-            hotkeyKeyCode = Int(preset.keyCode)
-            hotkeyModifiers = Int(preset.modifiers)
-            hotkeyDisplay = preset.display
+            hotkeys = [HotKeyBinding(
+                keyCode: Int(preset.keyCode),
+                carbonModifiers: Int(preset.modifiers),
+                display: preset.display)]
         }
         popupPosition = defaults.string(forKey: "popupPosition") ?? "center"
         ignoredApps = defaults.stringArray(forKey: "ignoredApps") ?? []
     }
 
-    func setHotkey(keyCode: Int, carbonModifiers: Int, display: String) {
-        hotkeyKeyCode = keyCode
-        hotkeyModifiers = carbonModifiers
-        hotkeyDisplay = display
+    // replacing 为 nil 表示新增；录到的组合与已有重复时保留首次出现的位置
+    func setHotkey(_ binding: HotKeyBinding, replacing id: String?) {
+        var list = hotkeys
+        if let id, let idx = list.firstIndex(where: { $0.id == id }) {
+            list[idx] = binding
+        } else if list.count < HotKeyBinding.maxCount {
+            list.append(binding)
+        } else {
+            return
+        }
+        var seen = Set<String>()
+        hotkeys = list.filter { seen.insert($0.id).inserted }
+    }
+
+    func removeHotkey(_ id: String) {
+        guard hotkeys.count > 1 else { return }
+        hotkeys.removeAll { $0.id == id }
     }
 }

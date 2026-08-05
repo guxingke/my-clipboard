@@ -56,6 +56,17 @@ final class HotKey {
     }
 }
 
+// 一组唤出热键。id 由组合本身决定，同组合天然去重
+struct HotKeyBinding: Codable, Equatable, Identifiable {
+    var keyCode: Int
+    var carbonModifiers: Int
+    var display: String
+
+    var id: String { "\(carbonModifiers)-\(keyCode)" }
+
+    static let maxCount = 3
+}
+
 // 旧版三预设，仅用于设置迁移
 enum HotKeyPreset: String {
     case ctrlCmdSpace, ctrlCmdC, ctrlCmdB

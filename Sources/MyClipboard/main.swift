@@ -1,6 +1,7 @@
 import AppKit
+import Carbon.HIToolbox
 
-// swift run MyClipboard --selftest：无 UI 验证存储层全链路
+// swift run MyClipboard --selftest：无 UI 验证存储层全链路与热键设置迁移
 if CommandLine.arguments.contains("--selftest") {
     do {
         try runSelfTest()
@@ -109,4 +110,53 @@ func runSelfTest() throws {
     assert(usage.itemCount == 0, "删除不彻底")
     assert(usage.blobBytes == 0, "blob 文件未清理")
     assert(try! db.items(matching: "历史工具", limit: 10).isEmpty, "FTS 未同步删除")
+
+    try checkHotkeyMigration()
+}
+
+// 热键设置：两级迁移 + 多组增删去重，用独立 UserDefaults suite，不碰真实设置
+private func checkHotkeyMigration() throws {
+    let suite = "myclipboard-selftest-\(ProcessInfo.processInfo.processIdentifier)"
+    guard let ud = UserDefaults(suiteName: suite) else {
+        throw NSError(domain: "selftest", code: 2,
+                      userInfo: [NSLocalizedDescriptionKey: "无法创建 UserDefaults suite"])
+    }
+    defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+    // 空设置 → 默认预设
+    assert(SettingsStore(defaults: ud).hotkeys.map(\.display) == ["⌃⌘Space"], "默认热键失败")
+
+    // 更旧的预设
+    ud.set("ctrlCmdB", forKey: "hotkeyPreset")
+    assert(SettingsStore(defaults: ud).hotkeys.map(\.display) == ["⌃⌘B"], "预设迁移失败")
+
+    // 旧单组三字段优先于预设
+    ud.set(11, forKey: "hotkeyKeyCode")
+    ud.set(Int(cmdKey | controlKey), forKey: "hotkeyModifiers")
+    ud.set("⌃⌘B", forKey: "hotkeyDisplay")
+    let s = SettingsStore(defaults: ud)
+    assert(s.hotkeys.count == 1 && s.hotkeys[0].keyCode == 11, "单组迁移失败")
+
+    // 增删与上限
+    s.setHotkey(HotKeyBinding(keyCode: 8, carbonModifiers: Int(cmdKey | controlKey),
+                              display: "⌃⌘C"), replacing: nil)
+    s.setHotkey(HotKeyBinding(keyCode: 49, carbonModifiers: Int(cmdKey | optionKey),
+                              display: "⌥⌘Space"), replacing: nil)
+    assert(s.hotkeys.count == 3, "添加热键失败")
+    s.setHotkey(HotKeyBinding(keyCode: 12, carbonModifiers: Int(cmdKey), display: "⌘Q"),
+                replacing: nil)
+    assert(s.hotkeys.count == 3, "超过上限仍被添加")
+    // 同组合重复添加不增行
+    s.setHotkey(s.hotkeys[0], replacing: nil)
+    assert(s.hotkeys.count == 3, "重复组合未去重")
+
+    s.removeHotkey(s.hotkeys[0].id)
+    assert(s.hotkeys.count == 2, "删除热键失败")
+    s.removeHotkey(s.hotkeys[0].id)
+    s.removeHotkey(s.hotkeys[0].id)
+    assert(s.hotkeys.count == 1, "最后一组热键被删除")
+
+    // 落盘后重新读取
+    let saved = s.hotkeys
+    assert(SettingsStore(defaults: ud).hotkeys == saved, "多组热键持久化失败")
 }
