@@ -40,6 +40,7 @@ final class PopupModel: ObservableObject {
     private let db: ClipDatabase
     var onClose: () -> Void = {}
     var onOpenManager: () -> Void = {}
+    var onTranslateText: (String) -> Void = { _ in }
 
     @Published var query = ""
     @Published var favoritesOnly = false
@@ -189,6 +190,31 @@ final class PopupModel: ObservableObject {
         copySelected()
     }
 
+    func translateSelected() {
+        translate(at: selectedIndex)
+    }
+
+    func translate(at index: Int) {
+        guard items.indices.contains(index), let id = items[index].id else { return }
+        let item = items[index]
+        let dbRef = db
+        let callback = onTranslateText
+        onClose()
+        Task.detached {
+            var text: String?
+            if let contents = try? dbRef.contents(forItem: id),
+               let c = contents.first(where: { $0.type == PBType.plainText }),
+               let d = dbRef.loadData(c) {
+                text = String(data: d, encoding: .utf8)
+            }
+            let final = (text?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+                ? text! : item.previewText
+            await MainActor.run {
+                callback(final)
+            }
+        }
+    }
+
     // 就地更新 pin 状态，不重查（保持列表位置；下次打开面板按新排序）
     func togglePin(at index: Int) {
         guard items.indices.contains(index), let id = items[index].id else { return }
@@ -316,6 +342,9 @@ struct PopupView: View {
                     case "f":
                         model.toggleFavoritesFilter()
                         return .handled
+                    case "e":
+                        model.translateSelected()
+                        return .handled
                     case ",":
                         model.onOpenManager()
                         return .handled
@@ -374,6 +403,9 @@ struct PopupView: View {
                                             Button("编辑标签 (⌘T)") {
                                                 model.beginEditTags(at: idx)
                                             }
+                                            Button("翻译 (⌘E)") {
+                                                model.translate(at: idx)
+                                            }
                                             Button("删除 (⌘⌫)", role: .destructive) {
                                                 model.selectedIndex = idx
                                                 model.deleteSelected()
@@ -410,6 +442,7 @@ struct PopupView: View {
                     keyHint("⌘P", "固定")
                     keyHint("⌘L", "收藏")
                     keyHint("⌘T", "标签")
+                    keyHint("⌘E", "翻译")
                     keyHint("⌘F", "只看收藏", active: model.favoritesOnly)
                     keyHint("⌘⌫", "删除")
                     keyHint("⌘,", "管理")

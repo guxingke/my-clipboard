@@ -42,5 +42,16 @@ cat > "$APP/Contents/Info.plist" <<'EOF'
 </plist>
 EOF
 
-codesign --force -s - "$APP"
+# 优先使用环境变量 SIGN_IDENTITY 或 keychain 中首个 Apple Development 证书（保持 TCC 权限在重编译后不失效），否则回退 ad-hoc
+if [[ -z "${SIGN_IDENTITY:-}" ]]; then
+    SIGN_IDENTITY=$(security find-identity -v -p codesigning \
+        | awk -F'"' '/Apple Development/ {print $2; exit}' || true)
+fi
+SIGN_IDENTITY="${SIGN_IDENTITY:--}"
+codesign --force --timestamp=none --sign "$SIGN_IDENTITY" "$APP"
+if [[ "$SIGN_IDENTITY" == "-" ]]; then
+    echo "signed ad-hoc"
+else
+    echo "signed with: $SIGN_IDENTITY"
+fi
 echo "done: $APP"

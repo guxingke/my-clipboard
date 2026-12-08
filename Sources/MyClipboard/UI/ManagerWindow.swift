@@ -471,10 +471,13 @@ struct SettingsTab: View {
     @State private var newIgnoredApp = ""
     @State private var recording: RecordTarget?
     @State private var keyMonitor: Any?
+    @State private var testingTranslate = false
+    @State private var translateTestResult = ""
 
     private enum RecordTarget: Equatable {
         case new
         case replace(String)
+        case translate
     }
 
     var body: some View {
@@ -570,6 +573,34 @@ struct SettingsTab: View {
                 Text("多组热键行为相同。需包含 ⌘/⌃/⌥ 至少一个修饰键。被系统占用的组合（如「表情与符号」的 ⌃⌘Space）注册后也不会触发。")
                     .font(.caption).foregroundStyle(.secondary)
             }
+            Section("划词翻译（OpenAI 兼容 API）") {
+                HStack {
+                    Text("翻译热键")
+                    Spacer()
+                    Button(recording == .translate ? "按下新组合键…（⎋ 取消）" : settings.translateHotkey.display) {
+                        recording == .translate ? stopRecording() : startRecording(.translate)
+                    }
+                }
+                TextField("API 地址", text: $settings.translateEndpoint)
+                    .textFieldStyle(.roundedBorder)
+                TextField("模型名称", text: $settings.translateModel)
+                    .textFieldStyle(.roundedBorder)
+                SecureField("API Key（本地服务可留空）", text: $settings.translateAPIKey)
+                    .textFieldStyle(.roundedBorder)
+                HStack {
+                    Button(testingTranslate ? "测试中…" : "测试连接") {
+                        runTranslateTest()
+                    }
+                    .disabled(testingTranslate)
+                    if !translateTestResult.isEmpty {
+                        Text(translateTestResult)
+                            .font(.caption)
+                            .foregroundStyle(translateTestResult.hasPrefix("连接成功") ? .green : .red)
+                    }
+                }
+                Text("支持全局划词按热键翻译（需授权「辅助功能」权限），或在剪贴板面板中选中历史按 ⌘E 直接翻译。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
         }
         .formStyle(.grouped)
     }
@@ -600,6 +631,8 @@ struct SettingsTab: View {
                 settings.setHotkey(binding, replacing: nil)
             case .replace(let id):
                 settings.setHotkey(binding, replacing: id)
+            case .translate:
+                settings.translateHotkey = binding
             }
             stopRecording()
             return nil
@@ -626,6 +659,23 @@ struct SettingsTab: View {
         guard !trimmed.isEmpty, !settings.ignoredApps.contains(trimmed) else { return }
         settings.ignoredApps.append(trimmed)
         newIgnoredApp = ""
+    }
+
+    private func runTranslateTest() {
+        testingTranslate = true
+        translateTestResult = ""
+        let ep = settings.translateEndpoint
+        let key = settings.translateAPIKey
+        Task {
+            let res = await LLMTranslator.testConnection(endpoint: ep, apiKey: key)
+            await MainActor.run {
+                testingTranslate = false
+                switch res {
+                case .success(let msg): translateTestResult = msg
+                case .failure(let err): translateTestResult = "失败：\(err.localizedDescription)"
+                }
+            }
+        }
     }
 }
 

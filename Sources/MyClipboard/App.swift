@@ -24,13 +24,16 @@ final class AppCore: NSObject, NSMenuDelegate {
     let db: ClipDatabase
     let quota: QuotaManager
     let panel: PanelController
+    let translatePanel: TranslatePanelController
     let manager: ManagerWindowController
 
     private var monitor: ClipboardMonitor?
     private var hotKeys: [HotKey] = []
+    private var translateHotKey: HotKey?
     private var statusItem: NSStatusItem?
     private var usageMenuItem: NSMenuItem?
     private var openPanelMenuItem: NSMenuItem?
+    private var translateMenuItem: NSMenuItem?
     private var cancellables = Set<AnyCancellable>()
     // 捕获处理（哈希/转码/写库）串行后台执行，不占主线程
     private let captureQueue = DispatchQueue(label: "com.gxk.myclipboard.capture", qos: .utility)
@@ -45,6 +48,7 @@ final class AppCore: NSObject, NSMenuDelegate {
         db = try ClipDatabase(directory: dataDirectory)
         quota = QuotaManager(db: db, settings: settings)
         panel = PanelController(db: db, settings: settings)
+        translatePanel = TranslatePanelController(settings: settings)
         manager = ManagerWindowController(db: db, quota: quota, settings: settings)
         super.init()
     }
@@ -54,9 +58,13 @@ final class AppCore: NSObject, NSMenuDelegate {
             self?.panel.hide()
             self?.manager.show()
         }
+        panel.onTranslateText = { [weak self] text in
+            self?.translatePanel.showWithText(text)
+        }
         setupMainMenu()
         setupStatusItem()
         registerHotKeys()
+        registerTranslateHotKey()
         startMonitor()
 
         // @Published 在 willSet 阶段发布，sink 里回读属性拿到的是旧值；
@@ -65,6 +73,11 @@ final class AppCore: NSObject, NSMenuDelegate {
             .dropFirst().removeDuplicates()
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.registerHotKeys() }
+            .store(in: &cancellables)
+        settings.$translateHotkey
+            .dropFirst().removeDuplicates()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.registerTranslateHotKey() }
             .store(in: &cancellables)
         settings.$pollInterval
             .dropFirst().removeDuplicates()
@@ -107,6 +120,15 @@ final class AppCore: NSObject, NSMenuDelegate {
         }
     }
 
+    private func registerTranslateHotKey() {
+        translateHotKey?.unregister()
+        let b = settings.translateHotkey
+        translateHotKey = HotKey(keyCode: UInt32(b.keyCode), modifiers: UInt32(b.carbonModifiers)) { [weak self] in
+            guard let self else { return }
+            self.translatePanel.triggerFromSelection(monitor: self.monitor)
+        }
+    }
+
     // accessory 应用无主菜单则 ⌘W/⌘C/⌘V 等键等价无处分发
     private func setupMainMenu() {
         let main = NSMenu()
@@ -143,6 +165,10 @@ final class AppCore: NSObject, NSMenuDelegate {
         open.target = self
         menu.addItem(open)
         openPanelMenuItem = open
+        let trans = NSMenuItem(title: "划词翻译", action: #selector(openTranslate), keyEquivalent: "")
+        trans.target = self
+        menu.addItem(trans)
+        translateMenuItem = trans
         let board = NSMenuItem(title: "管理看板…", action: #selector(openManager), keyEquivalent: "")
         board.target = self
         menu.addItem(board)
@@ -161,6 +187,7 @@ final class AppCore: NSObject, NSMenuDelegate {
     // 打开菜单时才计算占用，平时零开销；热键提示同时刷新（设置页改动后不会过时）
     func menuNeedsUpdate(_ menu: NSMenu) {
         openPanelMenuItem?.toolTip = settings.hotkeys.map(\.display).joined(separator: " / ")
+        translateMenuItem?.toolTip = settings.translateHotkey.display
         guard let s = try? quota.status() else { return }
         let over = s.isOver ? "（已超配额）" : ""
         usageMenuItem?.title =
@@ -169,6 +196,10 @@ final class AppCore: NSObject, NSMenuDelegate {
 
     @objc private func openPanel() {
         panel.show()
+    }
+
+    @objc private func openTranslate() {
+        translatePanel.triggerFromSelection(monitor: monitor)
     }
 
     @objc private func openManager() {

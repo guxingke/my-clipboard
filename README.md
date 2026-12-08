@@ -13,6 +13,7 @@ macOS 剪贴板历史工具，菜单栏常驻（LSUIElement）。Swift 6 + Swift
 - 管理看板：历史浏览（可按标签筛选）与批量删除、占用统计、按时间/类型清理、手动 vacuum
 - 从 Maccy 一次性导入，含从 SwiftData 变更日志恢复被条数上限删除的历史
 - 忽略指定 app 的复制内容；跳过 transient / concealed（密码管理器）标记的剪贴板
+- 划词翻译：全局热键（默认 ⌃⌘T）或面板内 ⌘E 唤出无焦点悬浮翻译窗，接入 OpenAI 兼容流式 API（支持智能翻译 / 纯译文 / 解释三模式）；取词优先走 Accessibility API，回退到菜单 Copy / 模拟 ⌘C 时自动暂停监听并还原剪贴板，不污染历史
 
 ## 设计背景
 
@@ -53,11 +54,11 @@ macOS 剪贴板历史工具，菜单栏常驻（LSUIElement）。Swift 6 + Swift
 cp -R build/MyClipboard.app /Applications/
 ```
 
-脚本执行 release 构建、组装 app bundle 并做 ad-hoc 签名（`codesign -s -`）。未做公证，首次打开需在「系统设置 > 隐私与安全性」放行。
+脚本执行 release 构建、组装 app bundle 并签名：优先使用 `$SIGN_IDENTITY` 或本机 Keychain 中的首个 `Apple Development` 证书（避免重编译后 TCC 授权失效），否则回退 ad-hoc（`SIGN_IDENTITY=-` 可强制 ad-hoc）。
 
 图标源为 `scripts/AppIcon.svg`，`scripts/make-icon.sh` 将其渲染为 `scripts/AppIcon.icns`（经 NSImage 光栅化，不依赖 rsvg/ImageMagick）。icns 随仓库提交，改图标后手动执行一次即可。
 
-macOS 15.4+ 对程序化读取剪贴板会反复弹确认，需在「系统设置 > 隐私与安全性 > 粘贴板」将 MyClipboard 设为「始终允许」。首次启动会检测并提示。
+macOS 15.4+ 对程序化读取剪贴板会反复弹确认，需在「系统设置 > 隐私与安全性 > 粘贴板」将 MyClipboard 设为「始终允许」。使用全局划词翻译还需在「系统设置 > 隐私与安全性 > 辅助功能」勾选 MyClipboard。首次启动会检测并提示。
 
 ## 快捷键
 
@@ -72,10 +73,23 @@ macOS 15.4+ 对程序化读取剪贴板会反复弹确认，需在「系统设�
 | ⌘P | 固定 / 取消固定 |
 | ⌘L | 收藏 / 取消收藏 |
 | ⌘T | 编辑选中项标签（逗号分隔，Enter 保存 / Esc 取消） |
+| ⌘E | 翻译选中项 |
 | ⌘F | 切换「只看收藏」 |
 | ⌘⌫ | 删除选中项 |
 | ⌘, | 打开管理看板 |
 | esc | 关闭面板 |
+
+翻译浮窗内（默认全局热键 ⌃⌘T，可在设置页修改）：
+
+| 键 | 行为 |
+| --- | --- |
+| ↩ / ⌘↩ | 阅读态复制译文并关闭（已钉住时不关闭）；编辑态提交重新翻译 |
+| ⌘C | 未选中局部文本时复制整段译文 |
+| ⌘1–3 / ⇥ | 切换模式（智能翻译 / 纯译文 / 解释）并重翻 |
+| ⌘R | 重新翻译 |
+| ⌘I | 编辑原文 |
+| ⌘P | 钉住 / 取消钉住浮窗 |
+| esc | 编辑态退出编辑；阅读态关闭浮窗 |
 
 唤出热键在设置页录制，可配最多 3 组，行为相同（某组被其它 app 占用时仍有备用）。需含至少一个 ⌘/⌃/⌥ 修饰键。被系统占用的组合（如 ⌃⌘Space）注册后不会触发。
 

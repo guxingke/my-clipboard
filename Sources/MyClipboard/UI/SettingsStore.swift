@@ -1,5 +1,6 @@
 import Foundation
 import Combine
+import Carbon.HIToolbox
 import ServiceManagement
 
 // 开机自启：以 SMAppService 状态为唯一事实源，不落 UserDefaults
@@ -44,6 +45,26 @@ final class SettingsStore: ObservableObject {
     @Published var ignoredApps: [String] {
         didSet { defaults.set(ignoredApps, forKey: "ignoredApps") }
     }
+    // MARK: - 划词翻译配置
+    @Published var translateEndpoint: String {
+        didSet { defaults.set(translateEndpoint, forKey: "translateEndpoint") }
+    }
+    @Published var translateModel: String {
+        didSet { defaults.set(translateModel, forKey: "translateModel") }
+    }
+    @Published var translateAPIKey: String {
+        didSet { defaults.set(translateAPIKey, forKey: "translateAPIKey") }
+    }
+    @Published var translateHotkey: HotKeyBinding {
+        didSet {
+            defaults.set(try? JSONEncoder().encode(translateHotkey), forKey: "translateHotkey")
+        }
+    }
+
+    static let defaultTranslateHotkey = HotKeyBinding(
+        keyCode: Int(kVK_ANSI_T),
+        carbonModifiers: Int(cmdKey | controlKey),
+        display: "⌃⌘T")
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
@@ -72,6 +93,15 @@ final class SettingsStore: ObservableObject {
         }
         popupPosition = defaults.string(forKey: "popupPosition") ?? "center"
         ignoredApps = defaults.stringArray(forKey: "ignoredApps") ?? []
+        translateEndpoint = defaults.string(forKey: "translateEndpoint") ?? "http://192.168.160.90:8081/v1"
+        translateModel = defaults.string(forKey: "translateModel") ?? "Qwen4-35B-A3B"
+        translateAPIKey = defaults.string(forKey: "translateAPIKey") ?? ""
+        if let data = defaults.data(forKey: "translateHotkey"),
+           let hk = try? JSONDecoder().decode(HotKeyBinding.self, from: data) {
+            translateHotkey = hk
+        } else {
+            translateHotkey = Self.defaultTranslateHotkey
+        }
     }
 
     // replacing 为 nil 表示新增；录到的组合与已有重复时保留首次出现的位置

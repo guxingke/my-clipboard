@@ -26,6 +26,11 @@ final class PanelController: NSObject, NSWindowDelegate {
         set { model.onOpenManager = newValue }
     }
 
+    var onTranslateText: (String) -> Void {
+        get { model.onTranslateText }
+        set { model.onTranslateText = newValue }
+    }
+
     init(db: ClipDatabase, settings: SettingsStore) {
         self.settings = settings
         model = PopupModel(db: db)

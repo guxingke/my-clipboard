@@ -4,6 +4,7 @@ import AppKit
 final class ClipboardMonitor {
     private var timer: Timer?
     private var lastChangeCount: Int
+    var paused = false
     private let shouldIgnoreApp: (String?) -> Bool
     private let onCapture: (Capture) -> Void
 
@@ -29,7 +30,12 @@ final class ClipboardMonitor {
         timer = nil
     }
 
+    func syncChangeCount() {
+        lastChangeCount = NSPasteboard.general.changeCount
+    }
+
     private func poll() {
+        guard !paused else { return }
         let pb = NSPasteboard.general
         guard pb.changeCount != lastChangeCount else { return }
         lastChangeCount = pb.changeCount
